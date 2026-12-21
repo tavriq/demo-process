@@ -27,7 +27,8 @@ function server(o) {
     log.push(method + ' ' + url);
     if (url.startsWith('fixtures/')) return res(200, fx(url.slice(9, -5)));
     const p = url.replace('/api/process/', '');
-    if (p === 'status') return res(200, { live: true, budget_rub: 15, spent_rub: 3 });
+    if (p === 'status') return res(200, { live: true, interview_live: true, budget_rub: 15, spent_rub: 3,
+      run_worst_rub: 1.95, runs_running: 0, interview_worst_rub: 11, interviews_running: 0 });
     if (p === 'interviews' && method === 'POST') { bodies.push(JSON.parse(init.body)); return res(201, start); }
     if (p === 'interviews/' + start.id + '/answers') {
       bodies.push(init.body);
@@ -215,12 +216,14 @@ test('голос: тап — запись, тап — отправка ауди�
 
 test('нет микрофона или нет доступа — остаётся поле текста', async () => {
   const P1 = page({ fetch: server().fetch });
+  await until(() => !P1.$('.pr-topics button').disabled);
   P1.$('.pr-topics button').click();
   await until(() => P1.api.iv.id);
   assert.ok(P1.$('.pr-mic').hidden, 'без mediaDevices кнопки нет');
   assert.ok(!P1.$('.pr-iv textarea').hidden);
   const m = media({ deny: true });
   const P2 = page({ fetch: server().fetch, navigator: m.navigator, MediaRecorder: m.MediaRecorder });
+  await until(() => !P2.$('.pr-topics button').disabled);
   P2.$('.pr-topics button').click();
   await until(() => P2.api.iv.id);
   P2.$('.pr-mic').click();

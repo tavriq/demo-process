@@ -1,7 +1,9 @@
 import json
+import math
 import threading
 import time
 from dataclasses import replace
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -57,7 +59,7 @@ def test_health_and_status(settings):
     assert r.json() == {"ok": True} and r.headers["cache-control"] == "no-store"
     assert r.headers["x-content-type-options"] == "nosniff"
     status = client.get("/api/process/status").json()
-    assert status == {"live": True, "budget_rub": 15.0, "spent_rub": 0.0,
+    assert status == {"live": True, "interview_live": True, "budget_rub": 15.0, "spent_rub": 0.0,
                       "run_worst_rub": round(run_worst_rub(settings), 2), "runs_running": 0,
                       "interview_worst_rub": round(interview_worst_rub(settings), 2), "interviews_running": 0,
                       "models": {"extract": "anthropic/claude-haiku-5-5", "improve": "anthropic/claude-haiku-5-5",
@@ -99,7 +101,41 @@ def test_offline_without_key(settings):
     client = TestClient(create_app(replace(settings, api_key="")))
     r = client.post("/api/process/runs", json={"text": TEXT})
     assert r.status_code == 503 and r.json()["code"] == "offline"
-    assert client.get("/api/process/status").json()["live"] is False
+    status = client.get("/api/process/status").json()
+    assert status["live"] is False and status["interview_live"] is False
+
+
+@pytest.mark.parametrize("extra, allowed", [(0, True), (1e-15, False), (0.001, False)])
+def test_interview_status_uses_unrounded_hold(settings, extra, allowed):
+    client, gw = make(settings)
+    store = client.app.state.store
+    worst = interview_worst_rub(settings)
+    remaining = Decimal(str(settings.daily_budget_rub)) - Decimal(str(worst))
+    assert store.reserve(float(remaining + Decimal(str(extra)))).allowed
+    status = client.get("/api/process/status").json()
+    assert status["live"] is True and status["interview_live"] is allowed
+    assert status["spent_rub"] + status["interview_worst_rub"] == pytest.approx(status["budget_rub"])
+    assert store.hold(worst).allowed is allowed and gw.calls == []
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_run_budget_uses_its_own_exact_cost(settings, allowed):
+    budget = float(Decimal("8.06") + Decimal(str(run_worst_rub(settings))))
+    client, gw = make(settings, happy(), daily_budget_rub=budget if allowed else math.nextafter(budget, 0))
+    store = client.app.state.store
+    old = store.reserve(8.06)
+    assert old.allowed
+    store.settle(old.reservation_id, 8.06)
+    status = client.get("/api/process/status").json()
+    assert status["live"] is allowed and status["interview_live"] is False
+    assert isinstance(status["spent_rub"], float) and status["spent_rub"] == 8.06
+    if allowed:
+        assert wait_done(client, start(client))["status"] == "done"
+        assert gw.steps() == ["extract", "improve"]
+    else:
+        r = client.post("/api/process/runs", json={"text": TEXT})
+        assert r.status_code == 503 and r.json()["code"] == "budget_exhausted"
+        assert gw.calls == [] and store.spent_today() == 8.06
 
 
 def test_budget_exhausted(settings):

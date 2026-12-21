@@ -96,7 +96,8 @@
       if (u.indexOf(base) !== 0) return real(url, init);
       var path = u.slice(base.length).split('?')[0];
       var post = !!init && init.method === 'POST';
-      if (path === 'status') return reply(200, { live: true, budget_rub: 15, spent_rub: 2.58, run_worst_rub: 0.93, runs_running: 0 });
+      if (path === 'status') return reply(200, { live: true, interview_live: true, budget_rub: 15, spent_rub: 0,
+        run_worst_rub: 0.93, runs_running: 0, interview_worst_rub: 2.58, interviews_running: 0 });
       var start = await load('start'), answers = await load('answers'), done = await load('done'), errors = await load('errors');
       if (path === 'interviews' && post) {
         var b = JSON.parse(init.body || '{}');

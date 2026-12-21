@@ -8,6 +8,7 @@ import math
 import secrets
 import urllib.error
 from dataclasses import replace
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -340,6 +341,31 @@ def test_a_timeout_at_anthropic_is_paid_within_the_reserve(sent, tmp_path):
     assert state["steps"][1]["rub"] == round(improve_rub, 4)
     assert improve_rub <= messages_worst_rub(HAIKU, sent_improve["messages"], sent_improve["max_tokens"], settings)
     assert store.spent_today() == pytest.approx(anthropic_cost_rub("claude-haiku-5-5", 3000, 1500, 90) + improve_rub)
+
+
+@pytest.mark.parametrize("rate, chars", [(90, 2500), (90.12345678, 2501)])
+def test_fallback_charge_leaves_the_rest_of_a_fully_funded_hold_usable(sent, tmp_path, rate, chars):
+    _, replies = sent
+    replies.append(TimeoutError())
+    settings = replace(Settings.from_env(ON), usd_rub=rate)
+    r = Router.from_settings(settings)
+    r.timeweb = FakeGateway([Reply("{}", tokens_in=1200, tokens_out=700)])
+    messages = [{"role": "user", "content": "а" * chars}]
+    worst = messages_worst_rub(HAIKU, messages, 3000, settings)
+    store = Store(tmp_path / "s.sqlite3", 15, 3)
+    hold = store.hold(15).reservation_id
+    call = store.reserve(worst, hold=(hold, worst), within_hold=True)
+    assert call.allowed and store.spent_exact() == 15
+    chat = r.chat(HAIKU, messages, None, 3000)
+    assert chat.route == "timeweb" and not replies
+    store.settle(call.reservation_id, chat.cost_rub, hold)
+    assert store.spent_exact() == 15
+    another = store.reserve(worst, hold=(hold, worst), within_hold=True)
+    assert another.allowed and store.spent_exact() == 15
+    store.settle(another.reservation_id, 0, hold)
+    store.settle(hold, 0)
+    assert store.spent_exact() == Decimal(str(chat.cost_rub))
+
 
 # ---------- the app ----------
 

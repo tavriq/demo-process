@@ -2,12 +2,14 @@
 an audio answer (fake STT), the gap by priority, «не знаю», the limit of 8, «Хватит», the final, the
 budget before the call, stt_failed, the report by its link, deletion after 30 days."""
 
+import math
 import sqlite3
 import tempfile
 import threading
 import time
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -133,7 +135,20 @@ def test_start_budget_refused_before_the_call(settings):
     store_of(client).reserve(15 - interview_worst_rub(settings) / 2)
     r = client.post(URL, json={"topic": "заявки"})
     assert r.status_code == 503 and r.json()["code"] == "budget_exhausted" and gw.calls == []
-    assert client.get("/api/process/status").json()["interviews_running"] == 0
+    status = client.get("/api/process/status").json()
+    assert status["interviews_running"] == 0 and status["live"] is True and status["interview_live"] is False
+
+
+def test_status_releases_idle_hold_before_computing_availability(settings):
+    client, _ = make(settings, [q()])
+    clock = FakeClock(datetime(2026, 1, 1, 12, tzinfo=MSK).timestamp())
+    store_of(client).clock = clock
+    start(client)
+    assert client.get("/api/process/status").json()["interview_live"] is False
+    clock.advance(settings.interview_idle_s + 1)
+    status = client.get("/api/process/status").json()
+    assert status["interviews_running"] == 0 and status["interview_live"] is True
+    assert status["spent_rub"] == round(store_of(client).spent_today(), 2)
 
 
 def test_busy_and_rate_limited(settings):
@@ -608,6 +623,55 @@ def test_parse_multipart_keeps_binary_as_is():
 
 
 # ---------- money stays inside the hold ----------
+
+@pytest.fixture(params=[0.0, 0.2, 2.299464, 8.06])
+def exact_budget(settings, request):
+    previous = request.param
+    budget = float(Decimal(str(previous)) + Decimal(str(interview_worst_rub(settings))))
+    return previous, budget
+
+
+def interview_with_spend(settings, previous, budget):
+    client, gw = make(settings, full_script(), daily_budget_rub=budget)
+    store = store_of(client)
+    if previous:
+        old = store.reserve(previous)
+        assert old.allowed
+        store.settle(old.reservation_id, previous)
+    return client, gw, store
+
+
+def test_full_interview_with_exactly_its_hold_left(settings, exact_budget):
+    previous, budget = exact_budget
+    client, gw, store = interview_with_spend(settings, previous, budget)
+    assert client.get("/api/process/status").json()["interview_live"] is True
+    body = start(client)
+    assert body["budget_left_rub"] == 0
+    for i, answer in enumerate(F["answers"], 1):
+        # Settled calls and the unspent hold must fit exactly. Other calls cannot use the hold.
+        assert store.spent_today() == budget and store.left_today() == 0
+        assert not store.reserve(0.000001).allowed
+        r = say(client, body["id"], answer)
+        assert r.status_code == 200 and r.json()["done"] is (i == 8)
+
+    state = wait_built(client, body["id"])
+    assert state["status"] == "done" and state["error"] is None
+    assert len(state["transcript"]) == 8 and state["process"]["steps"] and state["improve"]["changes"]
+    assert gw.steps() == ["ask"] + ["draft", "ask"] * 6 + ["ask", "draft", "extract", "improve"]
+    assert store.spent_today() == pytest.approx(previous + state["totals"]["rub"], abs=1e-3)
+    assert store.spent_today() < budget
+    assert client.post(f"{URL}/{body['id']}/finish").status_code == 202
+
+
+def test_just_below_interview_hold_refuses_before_call(settings, exact_budget):
+    previous, budget = exact_budget
+    client, gw, store = interview_with_spend(settings, previous, math.nextafter(budget, 0))
+    status = client.get("/api/process/status").json()
+    assert status["live"] is True and status["interview_live"] is False
+    r = client.post(URL, json={"topic": "заявки"})
+    assert r.status_code == 503 and r.json()["code"] == "budget_exhausted"
+    assert not gw.calls and not store.active_interviews() and store.spent_today() == previous
+
 
 def test_the_hold_gets_back_what_a_call_did_not_spend(settings):
     client, gw = make(settings, [Reply(q(), tokens_in=400, tokens_out=60)])
