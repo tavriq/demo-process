@@ -173,7 +173,7 @@
 .pr-stat { min-width: 0; }
 .pr-num { font-size: 21px; font-weight: 680; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.1; white-space: nowrap; }
 .pr-unit { font-size: 11.5px; color: var(--muted); line-height: 1.25; }
-.pr-diff { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; min-height: 1.3em; white-space: nowrap; }
+.pr-diff { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; min-height: 1.3em; white-space: normal; text-wrap: balance; }
 .pr-good { color: var(--ok); }
 .pr-worse { color: var(--red); }
 .pr-sum { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
