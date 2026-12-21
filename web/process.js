@@ -76,7 +76,6 @@ function s(tag, a, parent) {
   return el;
 }
 const roleVar = (id) => (id === E.SYS ? 'var(--ok)' : /^r[1-6]$/.test(id) ? 'var(--pr-' + id + ')' : 'var(--muted)');
-const fmtDays = (d) => (isFinite(d) ? n1(d) : '> ' + E.OVER_DAYS);
 
 function mount(root, opts) {
   opts = { api: '/api/process/', first: 'sales', motion: true, poll: 1000, ...opts };
@@ -149,8 +148,13 @@ function mount(root, opts) {
   modes.forEach(([m, t]) => {
     modeBtn[m] = seg.appendChild(button({ 'aria-pressed': String(m === 'before'), text: t, on: { click: () => setMode(m) } }));
   });
+  function fmtDays(d, unit = ' раб. дн.') {
+    const m = d * st.A.dayH * 60;
+    if (m < 60 || d < .1) return m && m < 1 ? '< 1 мин' : n0(m, ' мин');
+    return (isFinite(d) ? n1(d) : '> ' + E.OVER_DAYS) + unit;
+  }
   const stat = {};
-  const measures = [['hours', 'ч работы в месяц', n0, ' ч/мес'], ['rub', '₽ в месяц', n0, ' ₽'], ['days', 'раб. дней на заявку', fmtDays, ' дн']];
+  const measures = [['hours', 'ч работы в месяц', n0, ' ч/мес'], ['rub', '₽ в месяц', n0, ' ₽'], ['days', 'Срок на заявку', fmtDays, '']];
   const stats = div('stats', measures.map(([k, u]) => {
     stat[k] = { num: h('div', { pr: 'num', text: '—' }), diff: div('diff'), val: null, raf: 0 };
     return div('stat', [stat[k].num, h('div', { pr: 'unit', text: u }), stat[k].diff]);
@@ -583,7 +587,7 @@ function mount(root, opts) {
       lines(n.pool ? n.tx : n.lx - n.cx, n.pool ? n.ty : 4 - ((n.lines.length - 1) * 12) / 2, 'pr-ts', n.ta);
     }
     if (hot && n.kind === 'task' && info.queueN >= 0.5) {
-      const q = isFinite(info.queueN) ? 'очередь ' + n0(Math.max(1, Math.round(info.queueN))) + ' · ждут ' + fmtDays(info.queueDays) + ' дн' : 'очередь растёт · ждут > ' + E.OVER_DAYS + ' дн';
+      const q = 'очередь ' + (isFinite(info.queueN) ? n0(Math.max(1, info.queueN)) : 'растёт') + ' · ждут ' + fmtDays(info.queueDays);
       const t = s('text', { pr: 'ql pr-halo' }, g);
       (n.pool ? q.split(' · ') : [q]).forEach((l, i) => s('tspan', { x: -n.sw / 2, y: n.sh / 2 + 13 + i * lh, text: l }, t));
     }
@@ -633,15 +637,16 @@ function mount(root, opts) {
   }
 
   function drawStats(c) {
-    const after = st.mode === 'after';
+    const show = st.mode === 'after';
     measures.forEach(([k, , f, unit]) => {
-      tween(k, c[k], f);
+      tween(k, c[k], v => f(v, k === 'days' ? ' дн.' : ''));
       const el = stat[k].diff;
       const v = calcA[k] - calcB[k];
-      const was = isFinite(calcB[k]);
-      const r = Math.round(v * (k === 'days' ? 10 : 1));
-      el.className = 'pr-diff' + (after && (r || !was) ? (r < 0 || !was ? ' pr-good' : ' pr-worse') : '');
-      el.textContent = !after || !isFinite(calcA[k]) ? '' : !was ? 'было > ' + E.OVER_DAYS : r ? (r < 0 ? '−' : '+') + f(Math.abs(v)) + unit : 'без изменений';
+      const r = Math.round(k === 'days' ? v * 1e9 : v);
+      el.className = 'pr-diff' + (show && r ? r < 0 ? ' pr-good' : ' pr-worse' : '');
+      const a = f(Math.abs(v));
+      const sign = a[0] === '<' ? r < 0 ? 'выигрыш ' : 'рост ' : r < 0 ? '−' : '+';
+      el.textContent = !show || !isFinite(calcA[k]) ? '' : !isFinite(v) ? 'было ' + a : r ? sign + a + unit : 'без изменений';
     });
   }
 
@@ -650,12 +655,11 @@ function mount(root, opts) {
     cancelAnimationFrame(o.raf);
     const from = o.val;
     o.val = to;
-    if (from == null || !isFinite(from) || !isFinite(to) || reduced()) { put(o.num, f(to)); return; }
+    if (from == null || !isFinite(from) || !isFinite(to) || reduced()) return put(o.num, f(to));
     const t0 = performance.now();
-    const step = (t) => {
+    const step = t => {
       const p = Math.min(1, (t - t0) / 700);
-      const e = 1 - Math.pow(1 - p, 3);
-      put(o.num, f(from + (to - from) * e));
+      put(o.num, f(to + (from - to) * (1 - p) ** 3));
       if (p < 1) o.raf = requestAnimationFrame(step);
     };
     o.raf = requestAnimationFrame(step);
@@ -668,14 +672,14 @@ function mount(root, opts) {
     const R = E.report(base(), st.data.improve, st.over, { ...st.A, minutes: null, wait_hours: null }, st.ans);
     const A = R.A;
     const p = st.data.process;
-    const roleName = (id) => findId(p.roles, id)?.name || id;
-    const tag = (k) => h('span', { pr: 'src pr-' + k, text: SRC[k] });
-    const minTag = (id) => tag(st.mins[id] != null ? 'edit' : R.src.minutes[id]);
+    const roleName = id => findId(p.roles, id)?.name || id;
+    const tag = k => h('span', { pr: 'src pr-' + k, text: SRC[k] });
+    const minTag = id => tag(st.mins[id] != null ? 'edit' : R.src.minutes[id]);
     const sub = (t) => txt('h4', t);
     put(rep);
-    const cmp = div('cmp', [h('span'), txt('b', 'Было'), txt('b', 'Стало')]);
+    const cmp = div('cmp', [h('span'), ...modes.map(([, t]) => txt('b', t))]);
     measures.forEach(([k, l, f]) =>
-      cmp.append(txt('span', l), txt('span', f(R.before[k])), txt('span', f(R.after[k]))));
+      cmp.append(...[l, f(R.before[k]), f(R.after[k])].map(t => txt('span', t))));
     const worst = h('ol', { pr: 'worst' }, R.worst.map((w) => {
       const why = div('why', [n0(w.minutes) + ' мин за проход ', minTag(w.id)]);
       if (w.v > 1.005) why.append(' · ' + n2(w.v) + ' прохода на заявку — возвраты на доработку');
@@ -685,7 +689,7 @@ function mount(root, opts) {
     const f = R.first;
     const firstBox = f ? h('div', {}, [txt('b', f.name),
       h('div', { pr: 'big pr-good', text: '−' + n0(f.hours) + ' ч и −' + n0(f.rub) + ' ₽ в месяц' }),
-      h('div', { pr: 'why', text: 'дней на заявку: ' + fmtDays(R.before.days) + ' → ' + fmtDays(f.days) + (f.how ? ' · как: ' + f.how : '') })])
+      h('div', { pr: 'why', text: 'на заявку: ' + fmtDays(R.before.days) + ' → ' + fmtDays(f.days) + (f.how ? ' · как: ' + f.how : '') })])
       : small('Модель не предлагает автоматизировать шаги.');
     const kv = h('dl', { pr: 'kv' });
     const row = (k, v) => kv.append(txt('dt', k), h('dd', {}, v));
@@ -701,8 +705,8 @@ function mount(root, opts) {
     row('часов человека', [n0(A.hoursPerPerson) + ' в месяц ', tag(srcOf('hoursPerPerson'))]);
     const link = location.origin + location.pathname + '#report=' + st.rep;
     const said = h('p', { pr: 'small', role: 'status' });
-    const copy = () => (navigator.clipboard ? navigator.clipboard.writeText(link) : Promise.reject())
-      .then(() => { put(said, 'Ссылка скопирована — отчёт открывается по ней 30 суток.'); }, () => { put(said, 'Скопируйте ссылку: ' + link); });
+    const copy = () => (navigator.clipboard?.writeText(link) || Promise.reject())
+      .then(() => put(said, 'Ссылка скопирована — отчёт открывается по ней 30 суток.'), () => put(said, 'Скопируйте ссылку: ' + link));
     const mail = /^[^\s@?&/]+@[^\s@?&/]+$/.test(opts.mail || '') && h('a', { pr: 'btn', text: 'Обсудить внедрение',
       href: 'mailto:' + opts.mail + '?subject=' + encodeURIComponent('Обсудить внедрение: ' + (p.title || 'процесс')) + '&body=' + encodeURIComponent('Отчёт: ' + link) });
     const summary = st.data.improve?.summary;
