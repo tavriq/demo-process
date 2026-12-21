@@ -1,4 +1,3 @@
-/* Расчёт, «Стало», раскладка, симуляция, .bpmn — без DOM: window.PrEngine или require(). Контракт — docs/SPEC.md. */
 (function (root, make) {
   if (typeof module === 'object' && module.exports) module.exports = make();
   else root.PrEngine = make();
@@ -13,7 +12,6 @@ const SYS = 'sys';
 const SYS_NAME = 'Система';
 const OVER_DAYS = 20;
 
-/* Числа ≥ 0, иначе по умолчанию; minutes / wait_hours — по шагам из ответов. */
 function assume(a) {
   a = a || {};
   const r = {};
@@ -21,13 +19,10 @@ function assume(a) {
     const v = a[k] == null || a[k] === '' ? NaN : +a[k];
     r[k] = isFinite(v) && v >= 0 && (v > 0 || (k !== 'dayH' && k !== 'hoursPerPerson')) ? v : DEFAULTS[k];
   });
-  r.people = Object.assign({}, a.people);
-  r.minutes = Object.assign({}, a.minutes);
-  r.wait_hours = Object.assign({}, a.wait_hours);
+  for (const key of ['people', 'minutes', 'wait_hours']) r[key] = { ...a[key] };
   return r;
 }
 
-/* Поле ответа интервью → допущение: volume, rate, sN.minutes, sN.wait_hours, rN.people. */
 const FIELD = { volume: 'perMonth', rate: 'rate' };
 function applyAnswers(a, understood) {
   const A = assume(a);
@@ -42,21 +37,24 @@ function applyAnswers(a, understood) {
   return A;
 }
 
-/* Процесс с минутами и ожиданием из ответов поверх чисел модели. */
 function withAnswers(proc, a) {
   const A = assume(a);
-  return Object.assign({}, proc, { steps: proc.steps.map((s) => {
+  const steps = proc.steps.map((s) => {
     const m = A.minutes[s.id];
     const w = A.wait_hours[s.id];
-    return m == null && w == null ? s : Object.assign({}, s, m != null ? { minutes: +m } : {}, w != null ? { wait_hours: +w } : {});
-  }) });
+    if (m == null && w == null) return s;
+    const copy = { ...s };
+    if (m != null) copy.minutes = +m;
+    if (w != null) copy.wait_hours = +w;
+    return copy;
+  });
+  return { ...proc, steps };
 }
-const peopleOf = (A, role) => (+A.people[role] > 0 ? +A.people[role] : 1);
-const index = (proc) => { const by = {}; proc.steps.forEach((s) => { by[s.id] = s; }); return by; };
+const peopleOf = (A, role) => +A.people[role] > 0 ? +A.people[role] : 1;
+const index = (proc) => Object.fromEntries(proc.steps.map((s) => [s.id, s]));
 const startOf = (proc) => proc.steps.find((s) => s.kind === 'start') || proc.steps[0];
 const isWork = (s) => s.kind === 'task' || s.kind === 'decision';
 const roleOf = (s) => (s.auto ? SYS : s.role);
-/* Внешние роли (клиент, поставщик): нет поля — false. */
 const externals = (proc) => new Set((proc.roles || []).filter((r) => r.external === true).map((r) => r.id));
 
 function outs(s) {
@@ -64,12 +62,10 @@ function outs(s) {
   return (s.next || []).map((to) => ({ to, label: '' }));
 }
 
-/* Доли веток: петля (ребро назад или без него не дойдёт до конца) — loopShare; сразу в конец, если есть другие, — endShare
-   (mid — в «Было» вела на шаг, его убрали); прочие — поровну. */
+// mid сохраняет долю ветки после удаления шага перед концом.
 function edges(proc, A) {
   A = assume(A);
-  const by = index(proc);
-  const back = new Set(graph(proc).E.filter((e) => e.back).map((e) => e.from + '>' + e.to));
+  const { by, back } = graph(proc);
   const fin = (id, seen) => {
     const os = outs(by[id]).filter((o) => by[o.to]);
     seen.add(id);
@@ -84,30 +80,33 @@ function edges(proc, A) {
     const n = k.filter((x) => !x).length;
     const sh = (x) => (x === 1 ? A.loopShare : A.endShare);
     const fix = k.reduce((t, x) => t + (x && sh(x)), 0);
+    if (!n) throw new RangeError('Нет выхода из петли.');
+    if (fix >= 1) throw new RangeError('Сумма заданных долей на развилке должна быть меньше 1.');
     os.forEach((o, i) => {
-      const p = n && fix < 1 ? (k[i] ? sh(k[i]) : (1 - fix) / n) : 1 / os.length;
+      const p = k[i] ? sh(k[i]) : (1 - fix) / n;
       out.push({ from: s.id, to: o.to, label: o.label, p, loop: k[i] === 1 });
     });
   });
   return out;
 }
 
-/* v(s) — проходы заявки через шаг: поглощающая цепь Маркова. */
+// (I − Pᵀ)v = старт. Для поглощающей цепи диагональные опоры положительны.
 function visits(proc, A, E) {
-  E = E || edges(proc, A);
+  const ids = proc.steps.map((s) => s.id);
   const start = startOf(proc).id;
-  let v = {};
-  proc.steps.forEach((s) => { v[s.id] = 0; });
-  for (let it = 0; it < 200; it++) {
-    const nv = {};
-    proc.steps.forEach((s) => { nv[s.id] = s.id === start ? 1 : 0; });
-    E.forEach((e) => { nv[e.to] += v[e.from] * e.p; });
-    let diff = 0;
-    proc.steps.forEach((s) => { diff = Math.max(diff, Math.abs(nv[s.id] - v[s.id])); });
-    v = nv;
-    if (diff < 1e-12) break;
-  }
-  return v;
+  const n = ids.length;
+  const rows = ids.map((id) => [...ids.map((x) => +(x === id)), +(id === start)]);
+  for (const e of E || edges(proc, A)) rows[ids.indexOf(e.to)][ids.indexOf(e.from)] -= e.p;
+  rows.forEach((pivot, i) => {
+    const d = pivot[i];
+    if (!(d > 1e-12)) throw new RangeError('Проверьте выход из петли.');
+    for (let k = i; k <= n; k++) pivot[k] /= d;
+    for (const row of rows) {
+      const f = row[i];
+      if (row !== pivot && f) for (let k = i; k <= n; k++) row[k] -= f * pivot[k];
+    }
+  });
+  return Object.fromEntries(ids.map((id, i) => [id, rows[i][n]]));
 }
 
 function rawMinutes(s, A) {
@@ -117,7 +116,6 @@ function rawMinutes(s, A) {
 }
 const minutesOf = (s, A) => rawMinutes(s, A) * (s.auto ? A.autoFactor : 1);
 
-/* Ожидание на ребре: wait_hours из текста, иначе передача между ролями (с «Системой» — 0). */
 function edgeWait(from, to, A) {
   if (!isWork(to)) return 0;
   if (to.wait_hours != null && isFinite(+to.wait_hours)) return +to.wait_hours;
@@ -147,9 +145,10 @@ function calc(proc, assumptions) {
     const R = roles[r];
     R.people = peopleOf(A, r);
     R.hours = (A.perMonth * R.vmin) / 60;
-    R.rho = R.hours / (R.people * A.hoursPerPerson);
+    const rho = R.hours / (R.people * A.hoursPerPerson);
+    R.rho = Math.abs(rho - 1) <= 1e-12 ? 1 : rho;
     R.mean = R.vis ? R.vmin / R.vis / 60 : 0;
-    R.wq = R.rho >= 1 ? Infinity : (R.rho / (1 - R.rho)) * R.mean;
+    R.wq = R.rho >= 1 ? Infinity : R.rho / (1 - R.rho) * R.mean;
     R.level = R.rho >= 1 ? 'over' : R.rho > 0.85 ? 'hot' : 'ok';
     hours += R.hours;
     if (R.rho >= 1) over = true;
@@ -184,12 +183,11 @@ function calc(proc, assumptions) {
   };
 }
 
-/* Действие по шагу: совет модели, поверх — выбор посетителя. */
 function actions(proc, improve, overrides) {
   const by = index(proc);
   const ext = externals(proc);
   const out = {};
-  ((improve && improve.changes) || []).forEach((c) => {
+  (improve?.changes || []).forEach((c) => {
     if (by[c.step]) out[c.step] = { action: c.action, merge_into: c.merge_into || null, how: c.how || '', risk: c.risk || '' };
   });
   Object.keys(overrides || {}).forEach((id) => {
@@ -199,24 +197,26 @@ function actions(proc, improve, overrides) {
     const s = by[id];
     const a = out[id];
     const ok = ext.has(s.role) ? ['keep'] : s.kind === 'task' ? ['keep', 'automate', 'remove', 'merge'] : s.kind === 'decision' ? ['keep', 'automate'] : ['keep'];
-    if (ok.indexOf(a.action) < 0 || (a.action === 'merge' && (!by[a.merge_into] || a.merge_into === id))) a.action = 'keep';
+    if (!ok.includes(a.action) || (a.action === 'merge' && (!by[a.merge_into] || a.merge_into === id))) a.action = 'keep';
   });
   return out;
 }
 
-/* «Стало»: remove — входы идут на next; merge — минуты к merge_into; automate — «Система». */
 function after(proc, improve, overrides, assumptions) {
   const A = assume(assumptions);
   const acts = actions(proc, improve, overrides);
-  const steps = proc.steps.map((s) => Object.assign({}, s,
-    s.next ? { next: s.next.slice() } : {}, s.branches ? { branches: s.branches.map((b) => Object.assign({}, b)) } : {}));
+  const steps = proc.steps.map((s) => {
+    const copy = { ...s };
+    if (s.next) copy.next = s.next.slice();
+    if (s.branches) copy.branches = s.branches.map((b) => ({ ...b }));
+    return copy;
+  });
   const by = index({ steps });
   const gone = {};
   steps.forEach((s) => {
-    const a = acts[s.id] && acts[s.id].action;
+    const a = acts[s.id]?.action;
     if (a === 'automate') s.auto = true;
-    else if (a === 'remove') gone[s.id] = 'remove';
-    else if (a === 'merge') gone[s.id] = 'merge';
+    else if (a === 'remove' || a === 'merge') gone[s.id] = a;
   });
   const final = (id) => { const seen = {}; while (gone[id] === 'merge' && !seen[id]) { seen[id] = 1; id = acts[id].merge_into; } return id; };
   steps.forEach((s) => {
@@ -242,10 +242,9 @@ function after(proc, improve, overrides, assumptions) {
   });
   const roles = proc.roles.slice();
   if (kept.some((s) => s.auto)) roles.push({ id: SYS, name: SYS_NAME });
-  return Object.assign({}, proc, { steps: kept, roles, removed: Object.keys(gone), actions: acts });
+  return { ...proc, steps: kept, roles, removed: Object.keys(gone), actions: acts };
 }
 
-/* Отчёт (SPEC-analyst): Было → Стало, два шага с наибольшими потерями, первым — automate с наибольшей экономией ₽. */
 function report(proc, improve, overrides, assumptions, answered) {
   const A = assume(assumptions);
   const p = withAnswers(proc, A);
@@ -261,23 +260,39 @@ function report(proc, improve, overrides, assumptions, answered) {
     if (isWork(s)) S.minutes[s.id] = s.minutes != null ? 'answer' : 'assume';
     if (x.wait > 0) S.wait[s.id] = x.waitSrc === 'text' ? 'answer' : 'assume';
   });
+  const stepHours = (x) => b.roles[x.role] ? x.v * x.minutes * A.perMonth / 60 : 0;
   const worst = p.steps.filter((s) => b.roles[b.steps[s.id].role] && isWork(s)).map((s) => {
     const x = b.steps[s.id];
     const R = b.roles[x.role];
-    const hours = (A.perMonth * x.v * x.minutes) / 60;
+    const hours = stepHours(x);
     return { id: s.id, name: s.name, role: x.role, hours, rub: hours * A.rate, minutes: x.minutes, v: x.v, rho: R.rho, level: R.level };
   }).filter((w) => w.hours > 0).sort((u, v) => v.hours - u.hours).slice(0, 2);
+  const options = [];
   let first = null;
   Object.keys(acts).forEach((id) => {
     if (acts[id].action !== 'automate') return;
     const r = calc(after(p, null, { [id]: 'automate' }, A), A);
-    const e = { id, name: p.steps.find((s) => s.id === id).name, how: acts[id].how, hours: b.hours - r.hours, rub: b.rub - r.rub, days: r.days };
+    const hours = stepHours(b.steps[id]);
+    const e = { id, name: p.steps.find((s) => s.id === id).name, how: acts[id].how, hours, rub: hours * A.rate, days: r.days };
+    options.push(e);
     if (!first || e.rub > first.rub + 1e-9) first = e;
   });
-  return { A, before: b, after: a, worst, first, src: S };
+  return { A, before: b, after: a, worst, first, options, src: S };
 }
 
-/* ---------- раскладка ---------- */
+
+// ₽ × процент даёт копейки. Учитываем ошибку арифметики у полкопейки.
+function payback(hours, rate, share, setup, monthly) {
+  if (share > 100 || ![hours, rate, share, setup, monthly].every((v) => v >= 0 && Number.isFinite(v))) return;
+  const gross = hours * rate * share;
+  const eps = Math.min(.0001, 16 * Number.EPSILON * Math.max(1, gross));
+  const net = Math.round(gross + eps) - Math.round(monthly * 100);
+  const cost = Math.round(setup * 100);
+  const year = 12 * net - cost;
+  if (Number.isSafeInteger(year)) return {
+    net: net / 100, year: year / 100, months: net > 0 ? Math.ceil(cost / net) : null,
+  };
+}
 
 const G = { pad: 8, gap: 36, taskH: 44, evR: 12, dHalf: 17, cw: 6.1, cwSmall: 5.6, lh: 12, lane: 9 };
 
@@ -301,7 +316,6 @@ function wrap(text, max, lines) {
   return out;
 }
 
-/* Обход из старта: порядок, обратные рёбра, рёбра f1…fN и ранги. */
 function graph(proc) {
   const by = index(proc);
   const state = {};
@@ -323,7 +337,7 @@ function graph(proc) {
   proc.steps.forEach((s) => outs(s).forEach((o) => {
     if (by[o.to]) E.push({ id: 'f' + (E.length + 1), from: s.id, to: o.to, label: o.label, back: back.has(s.id + '>' + o.to) });
   }));
-  return { by, order, E, rank: ranks(proc, E) };
+  return { by, order, back, E, rank: ranks(proc, E) };
 }
 
 function ranks(proc, E) {
@@ -343,9 +357,8 @@ function ranks(proc, E) {
   return rank;
 }
 
-/* По рангам сверху вниз, в ряд до 3 мест. Обратные рёбра — справа, обходы — слева. */
 function layout(proc, opts) {
-  const W = (opts && opts.width) || 360;
+  const W = opts?.width || 360;
   const { by, order, E, rank } = graph(proc);
   const nBack = E.filter((e) => e.back).length;
   let leftN = 0;
@@ -363,15 +376,10 @@ function layout(proc, opts) {
     const CW = xR - xL;
     const nodes = {};
     const rows = [];
-    const maxRank = Math.max.apply(null, proc.steps.map((s) => rank[s.id]));
+    const maxRank = Math.max(...Object.values(rank));
     let y = G.pad + (nBack ? 8 : 0);
     for (let r = 0; r <= maxRank; r++) {
-      const ids = proc.steps.filter((s) => rank[s.id] === r).map((s) => s.id);
-      const bary = (id) => {
-        const xs = E.filter((e) => !e.back && e.to === id && nodes[e.from]).map((e) => nodes[e.from].cx);
-        return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : Infinity;
-      };
-      ids.sort((a, b) => (bary(a) - bary(b)) || (order.indexOf(a) - order.indexOf(b)));
+      const ids = order.filter((id) => rank[id] === r);
       let row = [];
       let wt = 0;
       const flush = () => { if (row.length) rows.push(row); row = []; wt = 0; };
@@ -401,8 +409,7 @@ function layout(proc, opts) {
           n.sh = Math.max(G.taskH, n.lines.length * G.lh + 12);
         } else {
           const half = s.kind === 'decision' ? G.dHalf : G.evR;
-          n.cx = s.kind === 'decision' && row.length === 1 ? (cellL + cellR) / 2 : cellL + Math.min((cellR - cellL) / 2, half + 34);
-          if (row.length === 1) n.cx = (xL + xR) / 2;
+          n.cx = row.length === 1 ? (xL + xR) / 2 : cellL + Math.min((cellR - cellL) / 2, half + 34);
           n.sw = n.sh = half * 2;
           n.lx = n.cx + half + 6;
           n.lines = wrap(s.name, Math.floor((cellR - 4 - n.lx) / G.cwSmall), 9);
@@ -418,7 +425,7 @@ function layout(proc, opts) {
         n.bottom = n.sy + n.sh;
         n.rowTop = y;
         n.rowBottom = y + rowH;
-        const lw = n.lx ? Math.max.apply(null, n.lines.map((l) => l.length)) * G.cwSmall : 0;
+        const lw = n.lx ? Math.max(...n.lines.map((l) => l.length)) * G.cwSmall : 0;
         n.box = { x: n.sx, y: Math.min(n.sy, n.cy - (n.lines.length * G.lh) / 2), w: n.lx ? n.lx + lw - n.sx : n.sw, h: 0 };
         n.box.h = Math.max(n.sy + n.sh, n.cy + (n.lx ? (n.lines.length * G.lh) / 2 : 0)) - n.box.y;
         n.ly = n.cy - ((n.lines.length - 1) * G.lh) / 2;
@@ -426,7 +433,7 @@ function layout(proc, opts) {
       });
       y += rowH + G.gap;
     });
-    const all = Object.keys(nodes).map((k) => nodes[k]);
+    const all = Object.values(nodes);
     const hits = (x1, y1, x2, y2, skip) => all.some((n) => {
       if (skip.indexOf(n.id) >= 0) return false;
       const b = n.box;
@@ -461,7 +468,7 @@ function layout(proc, opts) {
       else pts.push([lane, v.rowTop - 9], [v.cx, v.rowTop - 9], [v.cx, v.top]);
       out.push(Object.assign({}, e, { pts: simplify(pts), lab: e.label ? { x: lane - 4, y: exitY + 12, a: 'end' } : null }));
     });
-    const H = Math.max.apply(null, all.map((n) => n.box.y + n.box.h)) + G.pad + (nBack ? 12 : 0) + 6;
+    const H = Math.max(...all.map((n) => n.box.y + n.box.h)) + G.pad + (nBack ? 12 : 0) + 6;
     return { width: W, height: Math.ceil(H), nodes, edges: out, leftUsed, xL, xR };
   }
 }
@@ -476,12 +483,9 @@ function simplify(pts) {
   });
 }
 
-/* ---------- пул BPMN: дорожки ролей слева направо — экран от 900 px и .bpmn ---------- */
 
-// текст пула 12 px: cw — ширина буквы с запасом, lh — шаг строки
 const PG = { head: 32, tw: 110, gw: 36, ew: 30, lw: 84, gap: 24, tr: 6, tv: 16, mTop: 18, mBot: 34, cw: 7, lh: 14 };
 
-/* Столбец — ранг, ряд — дорожка роли (под-ряд на шаг в ранге). Рёбра — в зазорах и полосах, через шаги не идут. */
 function pool(proc) {
   const { by, order, E, rank } = graph(proc);
   const roles = proc.roles.filter((r) => proc.steps.some((s) => roleOf(s) === r.id));
@@ -506,10 +510,9 @@ function pool(proc) {
         n.sh = Math.max(56, n.lines.length * PG.lh + 14);
         n.up = n.sh / 2;
       } else {
-        // подпись события и развилки — над фигурой: справа выходят рёбра, снизу — возвраты
         n.sw = n.sh = s.kind === 'decision' ? PG.gw : PG.ew;
         n.lines = wrap(s.name, Math.floor(PG.lw / PG.cw), 9);
-        n.bw = Math.max(n.sw, 2 * Math.ceil(Math.max.apply(null, n.lines.map((l) => l.length)) * PG.cw / 2));
+        n.bw = Math.max(n.sw, 2 * Math.ceil(Math.max(...n.lines.map((l) => l.length)) * PG.cw / 2));
         n.a = s.auto ? 18 : 0;
         n.up = n.sh / 2 + 4 + n.a + n.lines.length * PG.lh;
       }
@@ -518,7 +521,7 @@ function pool(proc) {
     return { r, first, last: rows.length - 1, ids };
   });
 
-  // Маршрут: G — зазор после столбца, H/F — полоса над/под рядом (в дорожке ряда), третьим — номер дорожки.
+  // G — зазор за столбцом, H/F — над/под рядом. Последнее число — дорожка.
   const plans = E.map((e) => {
     const u = nodes[e.from];
     const v = nodes[e.to];
@@ -546,7 +549,6 @@ function pool(proc) {
     const h = v.row > u.row ? ['H', v.row, 0] : ['F', v.row, 0];
     return [R, [g1, yu], [g1, h], [g2, h], [g2, yv], L];
   });
-  // Отрезки в одном зазоре (полосе) — на разные дорожки; общая — у входов в один шаг.
   const lists = { G: {}, H: {}, F: {} };
   const sym = (r) => (r[0] === 'G' ? 2 * r[1] + 2 : r[0] === 'H' ? 2 * r[1] : r[0] === 'F' ? 2 * r[1] + 1.5 : r[0] === 'C' ? 2 * nodes[r[1]].col + 1 : 2 * nodes[r[1]].row + 1);
   plans.forEach((pts, i) => pts.forEach((b, k) => {
@@ -568,7 +570,6 @@ function pool(proc) {
     });
     return tr.length;
   };
-  // зазор перед целью ветки с подписью — шире подписи
   const lw = (e) => e.label.length * PG.cw + 4;
   const need = [];
   E.forEach((e, i) => {
@@ -593,10 +594,9 @@ function pool(proc) {
     return h;
   };
   rows.forEach((r) => {
-    r.up = Math.max.apply(null, r.ids.map((id) => nodes[id].up));
-    r.h = PG.mTop + r.up + Math.max.apply(null, r.ids.map((id) => nodes[id].sh / 2)) + PG.mBot;
+    r.up = Math.max(...r.ids.map((id) => nodes[id].up));
+    r.h = PG.mTop + r.up + Math.max(...r.ids.map((id) => nodes[id].sh / 2)) + PG.mBot;
   });
-  // имя роли — до двух строк поперёк дорожки
   lanes.forEach((l) => { rows[l.last].h += Math.max(0, Math.ceil((String(l.r.name).length / 2 + 2) * PG.cw + 16) - hOf(l)); });
   const band = {};
   let y = 0;
@@ -609,8 +609,7 @@ function pool(proc) {
     put('F', k);
   });
   const H = y;
-  Object.keys(nodes).forEach((id) => {
-    const n = nodes[id];
+  Object.values(nodes).forEach((n) => {
     n.cx = colX[n.col] + colW[n.col] / 2;
     n.cy = rows[n.row].cy;
     n.sx = n.cx - n.sw / 2;
@@ -631,10 +630,10 @@ function pool(proc) {
   const Y = (r) => (/[HF]/.test(r[0]) ? band[r[0] + r[1]] + 6 + r[2] * PG.tr : r[0] === 'B' ? nodes[r[1]].bottom : nodes[r[1]].cy);
   const out = E.map((e, i) => Object.assign({}, e, { pts: simplify(plans[i].map((p) => [X(p[0]), Y(p[1])])) }));
 
-  // Подпись ветки — первое свободное место: у прямой — у развилки, у ветки с поворотом — перед целью.
+  // Ближайшее свободное место для подписи.
   const hit = (a, b, m) => a.x < b.x + b.w + m && b.x < a.x + a.w + m && a.y < b.y + b.h + m && b.y < a.y + a.h + m;
   const busy = [];
-  Object.keys(nodes).forEach((id) => { const n = nodes[id]; busy.push({ x: n.sx, y: n.sy, w: n.sw, h: n.sh, m: 2 }, Object.assign({ m: 2 }, n.label || n.box)); });
+  Object.values(nodes).forEach((n) => { busy.push({ x: n.sx, y: n.sy, w: n.sw, h: n.sh, m: 2 }, Object.assign({ m: 2 }, n.label || n.box)); });
   out.forEach((e) => e.pts.forEach((p, i) => {
     const q = e.pts[i - 1];
     if (q) busy.push({ x: Math.min(p[0], q[0]), y: Math.min(p[1], q[1]), w: Math.abs(p[0] - q[0]), h: Math.abs(p[1] - q[1]), m: 0 });
@@ -666,43 +665,32 @@ function pool(proc) {
   return { pool: true, width: W, height: H, head: PG.head, nodes, edges: out, lanes: laneOut };
 }
 
-/* SVG-путь со скруглёнными углами. */
-function pathD(pts, r) {
-  r = r == null ? 6 : r;
-  let d = 'M' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const toward = (p, q, k) => p.map((x, i) => x + (q[i] - x) * k);
+
+function pathD(pts, r = 6) {
+  const xy = (p) => p.map((x) => x.toFixed(1)).join(' ');
+  let d = 'M' + xy(pts[0]);
   for (let i = 1; i < pts.length; i++) {
-    const p = pts[i];
-    if (i < pts.length - 1) {
-      const a = pts[i - 1];
-      const b = pts[i + 1];
-      const l1 = Math.hypot(p[0] - a[0], p[1] - a[1]);
-      const l2 = Math.hypot(b[0] - p[0], b[1] - p[1]);
-      const k = Math.min(r, l1 / 2, l2 / 2);
-      const s = [p[0] - ((p[0] - a[0]) / l1) * k, p[1] - ((p[1] - a[1]) / l1) * k];
-      const e = [p[0] + ((b[0] - p[0]) / l2) * k, p[1] + ((b[1] - p[1]) / l2) * k];
-      d += 'L' + s[0].toFixed(1) + ' ' + s[1].toFixed(1) + 'Q' + p[0].toFixed(1) + ' ' + p[1].toFixed(1) + ' ' + e[0].toFixed(1) + ' ' + e[1].toFixed(1);
-    } else d += 'L' + p[0].toFixed(1) + ' ' + p[1].toFixed(1);
+    const p = pts[i], a = pts[i - 1], b = pts[i + 1];
+    if (!b) return d + 'L' + xy(p);
+    const u = distance(p, a), v = distance(p, b);
+    const k = Math.min(r, u / 2, v / 2);
+    d += 'L' + xy(toward(p, a, k / u)) + 'Q' + xy(p) + ' ' + xy(toward(p, b, k / v));
   }
   return d;
 }
 
-/* Точка на ломаной при доле пути t ∈ [0, 1]. */
 function along(pts, t) {
-  let len = 0;
-  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  const len = pts.reduce((sum, p, i) => i ? sum + distance(p, pts[i - 1]) : 0, 0);
   let d = Math.max(0, Math.min(1, t)) * len;
   for (let i = 1; i < pts.length; i++) {
-    const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-    if (d <= l || i === pts.length - 1) {
-      const k = l ? Math.min(1, d / l) : 0;
-      return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * k, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * k];
-    }
+    const l = distance(pts[i], pts[i - 1]);
+    if (d <= l || i === pts.length - 1) return toward(pts[i - 1], pts[i], l ? Math.min(1, d / l) : 0);
     d -= l;
   }
   return pts[0];
 }
-
-/* ---------- симуляция: визуальная модель того же расчёта ---------- */
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -725,9 +713,7 @@ function createSim(proc, res, lay, opts) {
   const cap = opts.cap || 400;
   const showQ = 12;
   const lam = A.perMonth / A.hoursPerPerson;
-  let base = 0;
-  Object.keys(res.steps).forEach((id) => { const s = res.steps[id]; base += s.v * (s.minutes / 60 + s.wait); });
-  base = Math.max(base, 1);
+  const base = Math.max(1, Object.values(res.steps).reduce((sum, s) => sum + s.v * (s.minutes / 60 + s.wait), 0));
   const thin = Math.max(1, (lam * base) / 24);
   const k = Math.max(0.25, base / 12);
   const minTravel = 0.55 * k;
@@ -817,7 +803,6 @@ function createSim(proc, res, lay, opts) {
         const n = lay.nodes[sid];
         queues[sid] = perStep[sid].length;
         if (!n) return;
-        // queue (красная) — у узкого места, иначе wait
         perStep[sid].forEach((t, i) => { if (i < showQ) add(n.sx + 4 + i * 6.5, n.top - 7, res.steps[sid].level !== 'ok' ? 'queue' : 'wait'); });
         if (perStep[sid].length > showQ) more[sid] = perStep[sid].length - showQ;
       });
@@ -828,13 +813,12 @@ function createSim(proc, res, lay, opts) {
         const j = (serving[t.step] = (serving[t.step] || 0) + 1) - 1;
         if (n) add(n.kind === 'task' ? n.sx + n.sw - 8 - j * 7 : n.cx - j * 7, n.kind === 'task' ? n.sy + n.sh - 8 : n.cy, 'serve');
       });
-      // на ребре точки не ближе 12 px
       const on = new Map();
       toks.forEach((t) => {
         if (t.st !== 'move') return;
         const p = along(t.edge.pts, (now - t.t0) / Math.max(1e-9, t.until - t.t0));
         const a = on.get(t.edge) || [];
-        if (a.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 12)) return;
+        if (a.some((q) => distance(q, p) < 12)) return;
         on.set(t.edge, a.concat([p]));
         add(p[0], p[1], 'move', t.edge.e);
       });
@@ -843,62 +827,64 @@ function createSim(proc, res, lay, opts) {
   };
 }
 
-/* ---------- BPMN 2.0 с DI ---------- */
 
-const esc = (s) => String(s == null ? '' : s).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
+const esc = (s) => String(s ?? '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
 
-/* Координаты — из pool(): тот же пул, что на экране от 900 px. */
 function toBpmn(proc, opts) {
-  opts = opts || {};
   const P = pool(proc);
-  const tag = (s) => (s.kind === 'start' ? 'startEvent' : s.kind === 'end' ? 'endEvent' : s.kind === 'decision' ? 'exclusiveGateway' : s.auto ? 'serviceTask' : 'task');
-  const L = [];
-  L.push('<?xml version="1.0" encoding="UTF-8"?>');
-  L.push('<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" ' +
-    'xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" ' +
-    'id="Definitions_1" targetNamespace="http://bpmn.io/schema/bpmn">');
-  L.push('  <bpmn:collaboration id="Collaboration_1">');
-  L.push('    <bpmn:participant id="Participant_1" name="' + esc((proc.title || 'Процесс') + (opts.mode ? ' · ' + opts.mode : '')) + '" processRef="Process_1" />');
-  L.push('  </bpmn:collaboration>');
-  L.push('  <bpmn:process id="Process_1" isExecutable="false">');
-  L.push('    <bpmn:laneSet id="LaneSet_1">');
-  P.lanes.forEach((l) => {
-    L.push('      <bpmn:lane id="' + l.id + '" name="' + esc(l.name) + '">');
-    l.ids.forEach((id) => L.push('        <bpmn:flowNodeRef>' + id + '</bpmn:flowNodeRef>'));
-    L.push('      </bpmn:lane>');
-  });
-  L.push('    </bpmn:laneSet>');
-  proc.steps.forEach((s) => {
-    L.push('    <bpmn:' + tag(s) + ' id="' + s.id + '" name="' + esc(s.name) + '">');
-    if (s.quote) L.push('      <bpmn:documentation>' + esc(s.quote) + '</bpmn:documentation>');
-    L.push('    </bpmn:' + tag(s) + '>');
-  });
-  P.edges.forEach((e) => L.push('    <bpmn:sequenceFlow id="' + e.id + '"' + (e.label ? ' name="' + esc(e.label) + '"' : '') +
-    ' sourceRef="' + e.from + '" targetRef="' + e.to + '" />'));
-  L.push('  </bpmn:process>');
-  L.push('  <bpmndi:BPMNDiagram id="BPMNDiagram_1">');
-  L.push('    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Collaboration_1">');
-  const b = (x, yy, w, h) => '<dc:Bounds x="' + Math.round(x) + '" y="' + Math.round(yy) + '" width="' + Math.round(w) + '" height="' + Math.round(h) + '" />';
-  const lab = (r) => (r ? '<bpmndi:BPMNLabel>' + b(r.x, r.y, r.w, r.h) + '</bpmndi:BPMNLabel>' : '');
-  L.push('      <bpmndi:BPMNShape id="Participant_1_di" bpmnElement="Participant_1" isHorizontal="true">' + b(0, 0, P.width, P.height) + '</bpmndi:BPMNShape>');
-  P.lanes.forEach((l) => L.push('      <bpmndi:BPMNShape id="' + l.id + '_di" bpmnElement="' + l.id + '" isHorizontal="true">' + b(l.x, l.y, l.w, l.h) + '</bpmndi:BPMNShape>'));
-  proc.steps.forEach((s) => {
+  const title = esc((proc.title || 'Процесс') + (opts?.mode ? ' · ' + opts.mode : ''));
+  const lines = [`<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Definitions_1" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:collaboration id="Collaboration_1">
+    <bpmn:participant id="Participant_1" name="${title}" processRef="Process_1" />
+  </bpmn:collaboration>
+  <bpmn:process id="Process_1" isExecutable="false">
+    <bpmn:laneSet id="LaneSet_1">`];
+  const add = (line) => lines.push(line);
+  for (const l of P.lanes) {
+    add(`      <bpmn:lane id="${l.id}" name="${esc(l.name)}">`);
+    for (const id of l.ids) add(`        <bpmn:flowNodeRef>${id}</bpmn:flowNodeRef>`);
+    add('      </bpmn:lane>');
+  }
+  add('    </bpmn:laneSet>');
+  for (const s of proc.steps) {
+    const tag = s.kind === 'start' ? 'startEvent' : s.kind === 'end' ? 'endEvent' : s.kind === 'decision' ? 'exclusiveGateway' : s.auto ? 'serviceTask' : 'task';
+    add(`    <bpmn:${tag} id="${s.id}" name="${esc(s.name)}">`);
+    if (s.quote) add(`      <bpmn:documentation>${esc(s.quote)}</bpmn:documentation>`);
+    add(`    </bpmn:${tag}>`);
+  }
+  for (const e of P.edges) {
+    const label = e.label ? ` name="${esc(e.label)}"` : '';
+    add(`    <bpmn:sequenceFlow id="${e.id}"${label} sourceRef="${e.from}" targetRef="${e.to}" />`);
+  }
+  add(`  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Collaboration_1">`);
+  const round = Math.round;
+  const box = (x, y, w, h) => `<dc:Bounds x="${round(x)}" y="${round(y)}" width="${round(w)}" height="${round(h)}" />`;
+  const lab = (r) => r ? `<bpmndi:BPMNLabel>${box(r.x, r.y, r.w, r.h)}</bpmndi:BPMNLabel>` : '';
+  const draw = (tag, id, xml, attr = '') =>
+    add(`      <bpmndi:BPMN${tag} id="${id}_di" bpmnElement="${id}"${attr}>${xml}</bpmndi:BPMN${tag}>`);
+  const lane = (id, xml) => draw('Shape', id, xml, ' isHorizontal="true"');
+  lane('Participant_1', box(0, 0, P.width, P.height));
+  for (const l of P.lanes) lane(l.id, box(l.x, l.y, l.w, l.h));
+  for (const s of proc.steps) {
     const n = P.nodes[s.id];
-    L.push('      <bpmndi:BPMNShape id="' + s.id + '_di" bpmnElement="' + s.id + '"' + (s.kind === 'decision' ? ' isMarkerVisible="true"' : '') + '>' + b(n.sx, n.sy, n.sw, n.sh) + lab(n.label) + '</bpmndi:BPMNShape>');
-  });
-  P.edges.forEach((e) => {
-    L.push('      <bpmndi:BPMNEdge id="' + e.id + '_di" bpmnElement="' + e.id + '">' +
-      e.pts.map((p) => '<di:waypoint x="' + Math.round(p[0]) + '" y="' + Math.round(p[1]) + '" />').join('') + lab(e.labBox) + '</bpmndi:BPMNEdge>');
-  });
-  L.push('    </bpmndi:BPMNPlane>');
-  L.push('  </bpmndi:BPMNDiagram>');
-  L.push('</bpmn:definitions>');
-  return L.join('\n') + '\n';
+    draw('Shape', s.id, box(n.sx, n.sy, n.sw, n.sh) + lab(n.label), s.kind === 'decision' ? ' isMarkerVisible="true"' : '');
+  }
+  for (const e of P.edges) {
+    const pts = e.pts.map(([x, y]) => `<di:waypoint x="${round(x)}" y="${round(y)}" />`);
+    draw('Edge', e.id, pts.join('') + lab(e.labBox));
+  }
+  add(`    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`);
+  return lines.join('\n') + '\n';
 }
 
 return {
   DEFAULTS, SYS, SYS_NAME, OVER_DAYS,
-  assume, applyAnswers, withAnswers, report, externals, edges, visits, calc, actions, after, minutesOf, rawMinutes, edgeWait,
+  assume, applyAnswers, withAnswers, report, payback, externals, edges, visits, calc, actions, after, minutesOf, rawMinutes, edgeWait,
   wrap, layout, pool, pathD, along, rng, createSim, toBpmn,
 };
 });

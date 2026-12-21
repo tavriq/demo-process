@@ -215,10 +215,11 @@ def create_app(settings: Settings | None = None, client: ChatClient | None = Non
     @app.get(f"{PREFIX}/status")
     def status():
         store.maybe_purge()
-        spent = store.spent_today()
         interviews.expire_idle()
-        body = {"live": client is not None and spent + worst <= settings.daily_budget_rub,
-                "budget_rub": settings.daily_budget_rub, "spent_rub": round(spent, 2),
+        spent = store.spent_exact()
+        body = {"live": client is not None and store.can_cover(spent, worst),
+                "interview_live": client is not None and store.can_cover(spent, interview_worst),
+                "budget_rub": settings.daily_budget_rub, "spent_rub": round(float(spent), 2),
                 "run_worst_rub": round(worst, 2), "runs_running": slots.busy,
                 "interview_worst_rub": round(interview_worst, 2), "interviews_running": store.active_interviews(),
                 "models": settings.models()}

@@ -58,10 +58,19 @@ class El {
   addEventListener(t, fn) { (this.listeners[t] || (this.listeners[t] = [])).push(fn); }
   fire(type, extra) { (this.listeners[type] || []).forEach((fn) => fn(Object.assign({ type, target: this, preventDefault() {} }, extra))); }
   click() { if (!this.disabled) this.fire('click'); }
-  focus() {}
+  focus() {
+    let doc = this;
+    while (doc.parentNode) doc = doc.parentNode;
+    if (this.disabled || doc.activeElement === this) return;
+    doc.activeElement = this;
+    this.fire('focus');
+    for (let el = this; el; el = el.parentNode) el.fire('focusin', { target: this });
+  }
   scrollIntoView() {}
   // Селекторы: tag, .class, [attr] и [attr="v"] вместе, :not([hidden]) — достаточно для тестов и окна.
   matches(sel) {
+    if (sel.includes(',')) return sel.split(',').some((s) => this.matches(s));
+    if (sel.endsWith(':enabled')) return !this.disabled && this.matches(sel.slice(0, -8));
     const m = /^([a-z0-9]*)((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)(:not\(\[hidden\]\))?$/.exec(sel.trim());
     if (!m) throw new Error('селектор не поддержан: ' + sel);
     if (m[1] && m[1] !== this.localName) return false;
@@ -100,6 +109,7 @@ function page(o) {
     addEventListener(t, fn) { (this.listeners[t] || (this.listeners[t] = [])).push(fn); },
     requestAnimationFrame: () => 0, cancelAnimationFrame() {}, performance,
     setTimeout, clearTimeout, setInterval, clearInterval, Blob, FormData, URL, Response, console,
+    AbortSignal: o.AbortSignal || AbortSignal,
   };
   if (o.MediaRecorder) win.MediaRecorder = o.MediaRecorder;
   // o.Intl — своя замена Intl (браузер без данных локали ru)

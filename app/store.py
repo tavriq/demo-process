@@ -7,8 +7,8 @@ worst case fit the daily budget and records the worst case; ``settle`` replaces 
 cost. A run holds one reservation for its worst case (``hold``, status "held": both steps with a
 retry each) and moves every call's worst case out of it (``reserve(..., hold=…)``), so a second
 run cannot take that money. Holds left by a dead process are freed on startup (``release_holds``).
-An interview's calls stay inside its hold (``within_hold``) and give back to it what they did not
-spend (``settle(..., hold_id=…)``): an interview never spends more than its worst case.
+An interview's calls stay inside its hold (``within_hold``). Each settlement adjusts the unspent
+hold by the difference between the estimate and the actual cost, in either direction.
 
 An interview holds its worst case the same way (app.pricing.interview_worst_rub). Its row keeps the
 transcript with contacts masked, the drafts and the result for ``retention_days`` — never audio.
@@ -32,6 +32,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS spend (
     status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS spend_day ON spend (day);
+CREATE TABLE IF NOT EXISTS hold_exact (id INTEGER PRIMARY KEY, rub TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     ts REAL NOT NULL,
@@ -92,6 +94,29 @@ def rub_text(value: float) -> str:
 
 def _dumps(value) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _rub(value: float | str | Decimal) -> Decimal:
+    # Keep the original decimal price through hold transfers. Binary float rounding can put a
+    # fully funded interview one ULP over its cap after the first settlement.
+    return Decimal(str(value))
+
+
+def _spent(conn: sqlite3.Connection, day: str) -> Decimal:
+    rows = conn.execute("SELECT COALESCE(e.rub, s.rub) FROM spend s "
+                        "LEFT JOIN hold_exact e ON e.id = s.id AND s.status = 'held' WHERE s.day = ?", (day,))
+    return sum((_rub(rub) for rub, in rows), Decimal(0))
+
+
+def _save_hold(conn: sqlite3.Connection, hold_id: int, remaining: Decimal) -> None:
+    # Keep spend.rub numeric for existing readers. When the difference of two prices cannot
+    # round-trip through SQLite REAL, keep the exact balance for the lifetime of this hold.
+    numeric = float(remaining)
+    conn.execute("UPDATE spend SET rub = ? WHERE id = ?", (numeric, hold_id))
+    if _rub(numeric) == remaining:
+        conn.execute("DELETE FROM hold_exact WHERE id = ?", (hold_id,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO hold_exact (id, rub) VALUES (?, ?)", (hold_id, str(remaining)))
 
 
 class Store:
@@ -165,6 +190,10 @@ class Store:
         return (f"Дневной бюджет демо ({rub_text(self.daily_budget_rub)}) на сегодня закончился, живой прогон — "
                 "после 00:00 по Москве. Записанные примеры работают и сейчас.")
 
+    def can_cover(self, spent: Decimal, worst_rub: float, freed: float | Decimal = 0.0) -> bool:
+        """Use the same arithmetic for status and admission as for the ledger after the transfer."""
+        return spent - _rub(freed) + _rub(worst_rub) <= _rub(self.daily_budget_rub)
+
     def hold(self, worst_rub: float) -> Decision:
         """Hold a run's main pass: like ``reserve``, released with ``settle(id, 0)``."""
         return self.reserve(worst_rub, status="held")
@@ -179,20 +208,22 @@ class Store:
         today = self.day(now)
 
         def go(conn):
-            spent = conn.execute("SELECT COALESCE(SUM(rub), 0) FROM spend WHERE day = ?", (today,)).fetchone()[0]
-            moved, freed = 0.0, 0.0
+            spent = _spent(conn, today)
+            moved = freed = Decimal(0)
             if hold is not None:
-                row = conn.execute("SELECT rub, day FROM spend WHERE id = ? AND status = 'held'",
+                row = conn.execute("SELECT COALESCE(e.rub, h.rub), h.day FROM spend h "
+                                   "LEFT JOIN hold_exact e ON e.id = h.id WHERE h.id = ? AND h.status = 'held'",
                                    (hold[0],)).fetchone()
-                if within_hold and (row is None or float(row[0]) + 1e-9 < worst_rub):
-                    return Decision(False, "budget_exhausted", HOLD_MESSAGE)
                 if row:
-                    moved = min(float(row[0]), max(0.0, float(hold[1])))
-                    freed = moved if row[1] == today else 0.0  # a hold from yesterday is not in today's spend
-            if spent - freed + worst_rub > self.daily_budget_rub:
+                    moved = min(_rub(row[0]), max(Decimal(0), _rub(hold[1])))
+                    if row[1] == today:  # a hold from yesterday is not in today's spend
+                        freed = moved
+            if within_hold and moved < _rub(worst_rub):
+                return Decision(False, "budget_exhausted", HOLD_MESSAGE)
+            if not self.can_cover(spent, worst_rub, freed):
                 return Decision(False, "budget_exhausted", self.budget_message())
             if moved:
-                conn.execute("UPDATE spend SET rub = MAX(0, rub - ?) WHERE id = ?", (moved, hold[0]))
+                _save_hold(conn, hold[0], _rub(row[0]) - moved)
             cur = conn.execute("INSERT INTO spend (day, ts, rub, status) VALUES (?, ?, ?, ?)",
                                (today, now, float(worst_rub), status))
             return Decision(True, reservation_id=cur.lastrowid)
@@ -200,18 +231,19 @@ class Store:
         return self._write(go)
 
     def settle(self, reservation_id: int, rub: float, hold_id: int | None = None) -> None:
-        """The real cost of a reservation. ``hold_id``: a reservation made ``within_hold`` gives what it
-        did not spend back to its hold, if the hold is still held."""
-        if hold_id is None:
-            with closing(self._connect()) as conn:
-                conn.execute("UPDATE spend SET rub = ?, status = 'settled' WHERE id = ?", (float(rub), reservation_id))
-            return
-
+        """Record the full actual cost. A live interview hold absorbs savings and overruns on
+        individual calls, down to zero. A released hold is never reopened."""
         def go(conn):
-            row = conn.execute("SELECT rub FROM spend WHERE id = ? AND status = 'reserved'", (reservation_id,)).fetchone()
-            back = max(0.0, float(row[0]) - float(rub)) if row else 0.0
-            if back:
-                conn.execute("UPDATE spend SET rub = rub + ? WHERE id = ? AND status = 'held'", (back, hold_id))
+            if hold_id is None:
+                conn.execute("DELETE FROM hold_exact WHERE id = ?", (reservation_id,))
+            else:
+                row = conn.execute("SELECT COALESCE(e.rub, h.rub), r.rub FROM spend h JOIN spend r ON r.id = ? "
+                                   "LEFT JOIN hold_exact e ON e.id = h.id "
+                                   "WHERE h.id = ? AND h.status = 'held' AND r.status = 'reserved'",
+                                   (reservation_id, hold_id)).fetchone()
+                if row:
+                    remaining = _rub(row[0]) + _rub(row[1]) - _rub(rub)
+                    _save_hold(conn, hold_id, max(Decimal(0), remaining))
             conn.execute("UPDATE spend SET rub = ?, status = 'settled' WHERE id = ?", (float(rub), reservation_id))
 
         self._write(go)
@@ -222,13 +254,15 @@ class Store:
             row = conn.execute("SELECT rub FROM spend WHERE id = ? AND status = 'held'", (hold_id,)).fetchone()
         return float(row[0]) if row else 0.0
 
-    def spent_today(self) -> float:
+    def spent_exact(self) -> Decimal:
         with closing(self._connect()) as conn:
-            return float(conn.execute("SELECT COALESCE(SUM(rub), 0) FROM spend WHERE day = ?",
-                                      (self.day(),)).fetchone()[0])
+            return _spent(conn, self.day())
+
+    def spent_today(self) -> float:
+        return float(self.spent_exact())
 
     def left_today(self) -> float:
-        return self.daily_budget_rub - self.spent_today()
+        return float(_rub(self.daily_budget_rub) - self.spent_exact())
 
     # ---------- runs ----------
 
@@ -254,8 +288,11 @@ class Store:
     def release_holds(self) -> int:
         """Free the holds of runs a previous process left: nothing was spent from what is left of
         them. Their calls in flight stay reserved at the worst case. Call once on startup."""
-        with closing(self._connect()) as conn:
+        def go(conn):
+            conn.execute("DELETE FROM hold_exact")
             return conn.execute("UPDATE spend SET rub = 0, status = 'settled' WHERE status = 'held'").rowcount
+
+        return self._write(go)
 
     def fail_stale_runs(self) -> int:
         """Runs left "running" by a previous process: failed with code "restart", so their pages
@@ -320,11 +357,16 @@ class Store:
     def purge(self) -> None:
         now = self.clock()
         self._purged_at = now
-        with closing(self._connect()) as conn:
+
+        def go(conn):
             conn.execute("DELETE FROM runs WHERE ts <= ?", (now - self.retention_s,))
             conn.execute("DELETE FROM interviews WHERE ts <= ?", (now - self.retention_s,))
             conn.execute("DELETE FROM starts WHERE ts <= ?", (now - HOUR,))
             conn.execute("DELETE FROM spend WHERE ts <= ?", (now - 3 * 86400,))
+            conn.execute("DELETE FROM hold_exact WHERE NOT EXISTS "
+                         "(SELECT 1 FROM spend WHERE id = hold_exact.id AND status = 'held')")
+
+        self._write(go)
 
 
 class CapStore(Store):

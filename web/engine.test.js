@@ -209,3 +209,10 @@ test('выбор посетителя поверх совета и правил�
   const acts = E.actions(f.process, f.improve, { s5: 'merge' });
   assert.equal(acts.s5.action, 'keep', 'merge без merge_into — keep');
 });
+
+test('Несовместимые доли петли и отказа на одной развилке не заменяются равными', () => {
+  assert.throws(() => E.edges(chain(), { loopShare: .9, endShare: .1 }), /меньше 1/);
+  assert.throws(() => E.edges(chain(), { loopShare: .9, endShare: .2 }), /меньше 1/);
+  const ok = E.edges(chain(), { loopShare: .9, endShare: .05 });
+  near(ok.find((e) => e.from === 's2' && e.to === 's3').p, .05);
+});
